@@ -13,11 +13,17 @@
 		root * /srv/deploy
 		file_server
 	}
-	# the omega hive (omega-flagship/omegahive-deploy), on the shared network omegahive-proxy. The hive serves
-	# itself under /staging (HIVE_BASE_PATH), so the prefix is passed on, not stripped.
-	@omegahive path /staging /staging/*
+	# the omega hive (omega-flagship/omegahive-deploy), on the shared network omegahive-proxy. The hive and its UI's
+	# page server both serve under /staging (HIVE_BASE_PATH), so the prefix is passed on, not stripped. The hive's
+	# own paths go to the hive, first; every other /staging path is a page and goes to omegahive-ui. Each prefix is
+	# named bare and with /*, so /staging/apix still goes to the UI.
+	@omegahive path /staging/api /staging/api/* /staging/llm /staging/llm/* /staging/agent-hub /staging/agent-hub/* /staging/mcp /staging/mcp/* /staging/flow-studio /staging/flow-studio/*
 	handle @omegahive {
 		reverse_proxy omegahive:8700
+	}
+	@omegahive_ui path /staging /staging/*
+	handle @omegahive_ui {
+		reverse_proxy omegahive-ui:8701
 	}
 	handle {
 		reverse_proxy nostr-relay:8080
