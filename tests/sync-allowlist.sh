@@ -87,6 +87,7 @@ check "no avatar, a --drop the block does not hold: refused" 1 "$(run --drop zet
 check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
 check "no avatar, every key dropped: written" 0 "$(run --drop alpha --drop beta)"
 check "  it says the list is empty"         0 "$(grep -q 'the list is now EMPTY' "$T/out"; echo $?)"
+check "  and that the relay re-reads the file" 0 "$(grep -q 're-reads the file' "$T/out"; echo $?)"
 check "  no key is left"                    1 "$(grep -qE '"[0-9a-f]{64}"' "$T/config.toml"; echo $?)"
 check "  the empty block is still a block"  0 "$(grep -A1 '^pubkey_whitelist = \[$' "$T/config.toml" | tail -1 | grep -qx ']'; echo $?)"
 check "  the rest of the file is kept"      0 "$(grep -qx '# kept = "after the block"' "$T/config.toml"; echo $?)"
@@ -102,6 +103,36 @@ check "no avatar, every fleet key dropped, an external key: written" 0 "$(run --
 check "  the external line is kept as it is" 0 "$(grep -qx "  \"$E\",  # external: epsilon -- operator X, source <link>" "$T/config.toml"; echo $?)"
 check "  it does not say the list is empty" 1 "$(grep -q 'EMPTY' "$T/out"; echo $?)"
 check "  the fleet keys are gone"           1 "$(grep -qE "$A|$B" "$T/config.toml"; echo $?)"
+
+# A block this script cannot read line by line is refused before anything is written.
+shape() { # <name> <sed expression on the fixture> <args...>
+    local name="$1" expr="$2"; shift 2
+    fixture; sed -i "$expr" "$T/config.toml"; cp "$T/config.toml" "$T/before"
+    check "$name: refused"                  1 "$(run "$@")"
+    check "  it says it cannot read the block" 0 "$(grep -q 'cannot read the pubkey_whitelist block' "$T/out"; echo $?)"
+    check "  and the file is untouched"     0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+}
+oneline='/^pubkey_whitelist/,/^\]/c\pubkey_whitelist = ["'$A'", "'$B'"]'
+shape "a one-line block, no avatar"         "$oneline" --drop alpha
+shape "a one-line block, avatars listed"    "$oneline" alpha beta
+shape "an empty one-line block"             '/^pubkey_whitelist/,/^\]/c\pubkey_whitelist = []' alpha
+shape "a key on the opening line"           's/^pubkey_whitelist = \[$/pubkey_whitelist = [ "'$C'",  # gamma/' --drop beta
+shape "a block closed by an indented ]"     's/^\]$/  ]/' --drop alpha
+shape "two keys on one line"                's/^  "'$A'",  # alpha$/  "'$A'", "'$C'",  # alpha/' --drop alpha --drop beta
+shape "no block at all"                     '/^pubkey_whitelist/,/^\]/d' alpha
+
+fixture
+sed -i 's/^pubkey_whitelist = \[$/pubkey_whitelist=[   # the fleet/; s/# alpha$/# alpha "the first"/' "$T/config.toml"
+check "a comment after the bracket, a quote in a comment: written" 0 "$(run alpha beta)"
+check "  the comment after the bracket is kept" 0 "$(grep -qx 'pubkey_whitelist=\[   # the fleet' "$T/config.toml"; echo $?)"
+
+# A --drop name must look like an avatar name, so it cannot name an external line.
+fixture
+sed -i "/# beta/a\\  \"$(printf 'E%063X' 5)\",  # external: epsilon" "$T/config.toml"
+cp "$T/config.toml" "$T/before"
+check "--drop external: on an upper-case external key: refused" 1 "$(run --drop external: --drop alpha --drop beta)"
+check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+check "--drop --drop: refused"              1 "$(run --drop --drop alpha beta)"
 
 echo; echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

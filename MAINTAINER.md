@@ -166,6 +166,9 @@ With no avatar listed it runs only when `--drop` is given, and by the same rule:
 key the list would lose must be named. That is how a host's last avatar on this relay is
 reaped. It can leave the list empty, which admits nobody, and the script says so.
 
+It reads the block line by line, so it refuses, before writing, a block that is not in the
+shape it writes: `pubkey_whitelist = [` alone on its line, one key per line, a line `]`.
+
 Unlike the address book, this one **is** access control — it is what the relay enforces
 before accepting an event, and it lives with the relay because the relay is what reads
 it.

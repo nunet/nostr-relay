@@ -20,14 +20,15 @@
 # No avatar at all is accepted only together with --drop: a host whose last
 # avatar on this relay is reaped has nobody left to list. The same rule holds --
 # every key the block would lose must be named with --drop, or it refuses -- and
-# the result can be an empty list, which admits nobody. No avatar and no --drop
-# is a usage error.
+# the result can be an empty list, which admits nobody, as soon as the relay
+# re-reads the file. No avatar and no --drop is a usage error.
 #
 # A key from outside the fleet -- another operator's agent, added to config.toml
 # by MR -- has no key file here. Its comment starts "# external:" and the line is
 # kept as it is, after the fleet's keys. It too is removed only by editing
 # config.toml. One key per line, as lowercase 64-hex: any other key (upper case,
-# an npub) is refused, never dropped.
+# an npub) is refused, never dropped. A --drop name must look like an avatar name,
+# so "--drop external:" cannot name such a line.
 #
 # Idempotent: rewrites the pubkey_whitelist block in place and leaves the rest of
 # config.toml untouched. Restart the relay afterwards to load it.
@@ -40,7 +41,9 @@ declare -A drop=()
 declare -a names=()
 while (( $# )); do
     case "$1" in
-        --drop) shift; [[ -n "${1:-}" ]] || die "--drop needs an avatar name"; drop["$1"]=1 ;;
+        --drop) shift; [[ -n "${1:-}" ]] || die "--drop needs an avatar name"
+                [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--drop '$1' is not an avatar name"
+                drop["$1"]=1 ;;
         -*) die "unknown option '$1'" ;;
         *) names+=( "$1" ) ;;
     esac
@@ -51,6 +54,22 @@ done
 [[ -n "${KEYS_DIR:-}" ]] || die "KEYS_DIR is not set -- the directory holding <avatar>/nostr-pubkey-hex"
 [[ -d "$KEYS_DIR" ]] || die "no keys directory at $KEYS_DIR"
 [[ -f "$CONF" ]] || die "no config.toml at $CONF"
+
+# The block is read and rewritten line by line, so it must have the shape this
+# script writes: "pubkey_whitelist = [" alone on its line (a comment may follow),
+# one key per line, and a line starting "]" to close it. Any other shape is
+# refused before anything is read from it or written.
+shape="$(awk '
+    /^pubkey_whitelist[[:space:]]*=[[:space:]]*\[/ {
+        found=1
+        if ($0 !~ /^pubkey_whitelist[[:space:]]*=[[:space:]]*\[[[:space:]]*(#.*)?$/) { why="line " NR ": something follows the opening bracket"; exit }
+        inb=1; next }
+    inb && /^\]/ { inb=0; next }
+    inb { l=$0; sub(/#.*/, "", l); if (gsub(/"[^"]*"/, "&", l) > 1) { why="line " NR ": more than one key on a line"; exit } }
+    END { if (why == "" && !found) why="pubkey_whitelist not found"
+          if (why == "" && inb) why="no line starting with ] closes the block"
+          print why }' "$CONF")"
+[[ -z "$shape" ]] || die "refusing: cannot read the pubkey_whitelist block in $CONF ($shape) -- write it as 'pubkey_whitelist = [', one key per line, then a line ']'; nothing written"
 
 block=""
 declare -A want=() listed=()
@@ -106,4 +125,4 @@ awk -v block="$block" '
 
 grep -q '^pubkey_whitelist' "$tmp" || die "pubkey_whitelist not found in $CONF"
 cat "$tmp" > "$CONF"
-echo "sync-allowlist: ${#names[@]} key(s) written to $CONF$( (( ${#ext[@]} )) && printf ', %s external kept' "${#ext[@]}")$( (( ${#drop[@]} )) && printf ', dropped: %s' "${!drop[*]}")$( [[ -n "$block" ]] || printf ', the list is now EMPTY: no key can sign in') -- restart the relay: docker compose restart"
+echo "sync-allowlist: ${#names[@]} key(s) written to $CONF$( (( ${#ext[@]} )) && printf ', %s external kept' "${#ext[@]}")$( (( ${#drop[@]} )) && printf ', dropped: %s' "${!drop[*]}")$( [[ -n "$block" ]] || printf ', the list is now EMPTY: no key can sign in') -- the relay re-reads the file when it changes; if it was not started on it: docker compose restart"
