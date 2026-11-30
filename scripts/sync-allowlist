@@ -11,8 +11,8 @@
 #
 # It REFUSES to drop a key. The new block replaces the old one whole, so a caller
 # that passes a short list -- a store missing some avatars, a typo, a fleet file
-# half-written -- would lock everyone it left out off the relay at the next
-# restart. A key already in config.toml stays unless its avatar is named with
+# half-written -- would lock everyone it left out off the relay as soon as it
+# re-reads the file. A key already in config.toml stays unless its avatar is named with
 # --drop (reap does that), or is listed again with a new key (a rotation: the
 # new key replaces the old). A key in the block without a "# <avatar>" comment
 # cannot be named, so it can only be removed by editing config.toml.
@@ -27,11 +27,15 @@
 # by MR -- has no key file here. Its comment starts "# external:" and the line is
 # kept as it is, after the fleet's keys. It too is removed only by editing
 # config.toml. One key per line, as lowercase 64-hex: any other key (upper case,
-# an npub) is refused, never dropped. A --drop name must look like an avatar name,
-# so "--drop external:" cannot name such a line.
+# an npub) is refused, never dropped. So is any line in the block that is not a
+# blank, a comment, or one double-quoted key (a single-quoted key, a table header,
+# a setting): the relay may read a key there that this script cannot see. A
+# --drop name must look like an avatar name, so "--drop external:" cannot name
+# an external line.
 #
 # Idempotent: rewrites the pubkey_whitelist block in place and leaves the rest of
-# config.toml untouched. Restart the relay afterwards to load it.
+# config.toml untouched. The relay re-reads the file when it changes: no restart,
+# unless it was not started on this file.
 set -euo pipefail
 
 CONF="${CONF:-$(cd "$(dirname "$0")/.." && pwd)/config.toml}"
@@ -57,15 +61,19 @@ done
 
 # The block is read and rewritten line by line, so it must have the shape this
 # script writes: "pubkey_whitelist = [" alone on its line (a comment may follow),
-# one key per line, and a line starting "]" to close it. Any other shape is
-# refused before anything is read from it or written.
+# then only blank lines, comment lines and lines holding one double-quoted key
+# (a comma and a comment may follow), and a line starting "]" to close it. Any
+# other shape is refused before anything is read from it or written: an indented
+# "]" would otherwise borrow a later array's closing line, and a single-quoted
+# key would be dropped unseen.
 shape="$(awk '
     /^pubkey_whitelist[[:space:]]*=[[:space:]]*\[/ {
         found=1
         if ($0 !~ /^pubkey_whitelist[[:space:]]*=[[:space:]]*\[[[:space:]]*(#.*)?$/) { why="line " NR ": something follows the opening bracket"; exit }
         inb=1; next }
     inb && /^\]/ { inb=0; next }
-    inb { l=$0; sub(/#.*/, "", l); if (gsub(/"[^"]*"/, "&", l) > 1) { why="line " NR ": more than one key on a line"; exit } }
+    inb { l=$0; sub(/#.*/, "", l); if (gsub(/"[^"]*"/, "&", l) > 1) { why="line " NR ": more than one key on a line"; exit }
+          if ($0 !~ /^[[:space:]]*("[^"]*"[[:space:]]*,?[[:space:]]*)?(#.*)?$/) { why="line " NR ": not a blank, a comment or one double-quoted key"; exit } }
     END { if (why == "" && !found) why="pubkey_whitelist not found"
           if (why == "" && inb) why="no line starting with ] closes the block"
           print why }' "$CONF")"

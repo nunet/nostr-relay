@@ -110,6 +110,7 @@ shape() { # <name> <sed expression on the fixture> <args...>
     fixture; sed -i "$expr" "$T/config.toml"; cp "$T/config.toml" "$T/before"
     check "$name: refused"                  1 "$(run "$@")"
     check "  it says it cannot read the block" 0 "$(grep -q 'cannot read the pubkey_whitelist block' "$T/out"; echo $?)"
+    check "  and how to write it"           0 "$(grep -q "write it as 'pubkey_whitelist = \['" "$T/out"; echo $?)"
     check "  and the file is untouched"     0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
 }
 oneline='/^pubkey_whitelist/,/^\]/c\pubkey_whitelist = ["'$A'", "'$B'"]'
@@ -120,6 +121,24 @@ shape "a key on the opening line"           's/^pubkey_whitelist = \[$/pubkey_wh
 shape "a block closed by an indented ]"     's/^\]$/  ]/' --drop alpha
 shape "two keys on one line"                's/^  "'$A'",  # alpha$/  "'$A'", "'$C'",  # alpha/' --drop alpha --drop beta
 shape "no block at all"                     '/^pubkey_whitelist/,/^\]/d' alpha
+# Inside the block only a blank line, a comment line or one double-quoted key is read.
+later='$a\[limits]\nmessages_per_sec = 50\nkinds = [\n  1,\n  4,\n]\n[options]\nreject_future_seconds = 1800'
+shape "an indented ], a later array's ] after it" 's/^\]$/  ]/; '"$later" --drop alpha --drop beta
+check "  the later table is still there"    0 "$(grep -qx 'messages_per_sec = 50' "$T/config.toml"; echo $?)"
+shape "an indented ], a later ], avatars listed" 's/^\]$/  ]/; '"$later" alpha beta
+shape "a single-quoted key, no avatar"      "/# beta/a\\  '$E',  # epsilon" --drop alpha --drop beta
+shape "a single-quoted key, avatars listed" "/# beta/a\\  '$E',  # epsilon" alpha beta
+shape "a single-quoted key after a key"     's/^  "'$A'",  # alpha$/  "'$A'", '"'$E'"',  # alpha/' --drop alpha --drop beta
+shape "a table header in the block"         '/# alpha/a\[limits]' alpha beta
+shape "a setting in the block"              '/# alpha/a\address = "0.0.0.0"' alpha beta
+shape "a lone comma in the block"           '/# alpha/a\  ,' alpha beta
+shape "a # inside the quotes, a second key" 's/^  "'$B'",  # beta$/  "#alpha ", "'$B'",/' --drop alpha
+shape "a bare word in the block"            '/# alpha/a\  '$C',  # gamma' alpha beta
+
+fixture
+sed -i '/# alpha/a\\n  # a comment line\n\t' "$T/config.toml"; sed -i 's/^  "'$B'",  # beta$/  "'$B'"  # beta/' "$T/config.toml"
+check "a blank line, a comment line, a tab line, a key with no comma: written" 0 "$(run alpha --drop beta)"
+check "  beta is gone, alpha is kept"       0 "$(grep -qx "  \"$A\",  # alpha" "$T/config.toml" && ! grep -q "$B" "$T/config.toml"; echo $?)"
 
 fixture
 sed -i 's/^pubkey_whitelist = \[$/pubkey_whitelist=[   # the fleet/; s/# alpha$/# alpha "the first"/' "$T/config.toml"
@@ -132,7 +151,13 @@ sed -i "/# beta/a\\  \"$(printf 'E%063X' 5)\",  # external: epsilon" "$T/config.
 cp "$T/config.toml" "$T/before"
 check "--drop external: on an upper-case external key: refused" 1 "$(run --drop external: --drop alpha --drop beta)"
 check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
-check "--drop --drop: refused"              1 "$(run --drop --drop alpha beta)"
+# On the plain fixture each of these would be written if the name rule let it through.
+fixture; cp "$T/config.toml" "$T/before"
+for bad in --drop -x .hidden _x a/b 'a b' 'alpha:' 'alpha#'; do
+    check "--drop '$bad': refused"          1 "$(run --drop "$bad" alpha beta)"
+    check "  as not an avatar name"         0 "$(grep -q "is not an avatar name" "$T/out"; echo $?)"
+    check "  and the file is untouched"     0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+done
 
 echo; echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]

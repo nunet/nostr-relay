@@ -149,7 +149,8 @@ swapped key fails loud instead of misdelivering silently.
 ## 4. Pin the pubkey in the relay allowlist
 
 `scripts/sync-allowlist` writes `pubkey_whitelist` in `config.toml` from
-`$KEYS_DIR/<avatar>/nostr-pubkey-hex`, then you restart the relay (`docker compose restart` in this repo). Closed
+`$KEYS_DIR/<avatar>/nostr-pubkey-hex`. The relay re-reads the file when it changes, so no
+restart is needed (`docker compose restart` in this repo only if it was not started on this file). Closed
 set = no spam/discovery problem internally.
 
 ```sh
@@ -167,13 +168,16 @@ key the list would lose must be named. That is how a host's last avatar on this 
 reaped. It can leave the list empty, which admits nobody, and the script says so.
 
 It reads the block line by line, so it refuses, before writing, a block that is not in the
-shape it writes: `pubkey_whitelist = [` alone on its line, one key per line, a line `]`.
+shape it writes: `pubkey_whitelist = [` alone on its line, one double-quoted key per line, a
+line `]`. Between the two only blank lines and comment lines are accepted besides keys: a
+single-quoted key, a table header, a setting or an indented `]` there is refused.
 
 Unlike the address book, this one **is** access control — it is what the relay enforces
 before accepting an event, and it lives with the relay because the relay is what reads
 it.
 
-`config.toml` is read **only at relay start**, so a change here means a restart. To
+The relay re-reads `config.toml` whenever the file changes, and keeps the previous list if
+the new file does not parse. To
 check whether the running relay is actually carrying the current allowlist — rather
 than assuming — `harness-core/fleet mailbox` prints an `in relay` column per avatar,
 in a menu that is also how you act on it. It does steps 3, 4 and 6 across the whole
