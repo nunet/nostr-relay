@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Write the relay's pubkey_whitelist from the public keys in the keys directory.
 #
-#   KEYS_DIR=<dir> scripts/sync-allowlist [--drop <avatar>]... <avatar> [avatar...]
+#   KEYS_DIR=<dir> scripts/sync-allowlist [--drop <avatar>]... [avatar...]
 #
 # The allowlist IS access control -- the relay enforces it before accepting an
 # event -- so it lives here, with the relay that reads it. The keys come from
@@ -16,6 +16,12 @@
 # --drop (reap does that), or is listed again with a new key (a rotation: the
 # new key replaces the old). A key in the block without a "# <avatar>" comment
 # cannot be named, so it can only be removed by editing config.toml.
+#
+# No avatar at all is accepted only together with --drop: a host whose last
+# avatar on this relay is reaped has nobody left to list. The same rule holds --
+# every key the block would lose must be named with --drop, or it refuses -- and
+# the result can be an empty list, which admits nobody. No avatar and no --drop
+# is a usage error.
 #
 # A key from outside the fleet -- another operator's agent, added to config.toml
 # by MR -- has no key file here. Its comment starts "# external:" and the line is
@@ -41,7 +47,7 @@ while (( $# )); do
     shift
 done
 
-(( ${#names[@]} )) || { echo "usage: KEYS_DIR=<dir> $(basename "$0") [--drop <avatar>]... <avatar> [avatar...]" >&2; exit 2; }
+(( ${#names[@]} || ${#drop[@]} )) || { echo "usage: KEYS_DIR=<dir> $(basename "$0") [--drop <avatar>]... [avatar...]" >&2; exit 2; }
 [[ -n "${KEYS_DIR:-}" ]] || die "KEYS_DIR is not set -- the directory holding <avatar>/nostr-pubkey-hex"
 [[ -d "$KEYS_DIR" ]] || die "no keys directory at $KEYS_DIR"
 [[ -f "$CONF" ]] || die "no config.toml at $CONF"
@@ -100,4 +106,4 @@ awk -v block="$block" '
 
 grep -q '^pubkey_whitelist' "$tmp" || die "pubkey_whitelist not found in $CONF"
 cat "$tmp" > "$CONF"
-echo "sync-allowlist: ${#names[@]} key(s) written to $CONF$( (( ${#ext[@]} )) && printf ', %s external kept' "${#ext[@]}")$( (( ${#drop[@]} )) && printf ', dropped: %s' "${!drop[*]}") -- restart the relay: docker compose restart"
+echo "sync-allowlist: ${#names[@]} key(s) written to $CONF$( (( ${#ext[@]} )) && printf ', %s external kept' "${#ext[@]}")$( (( ${#drop[@]} )) && printf ', dropped: %s' "${!drop[*]}")$( [[ -n "$block" ]] || printf ', the list is now EMPTY: no key can sign in') -- restart the relay: docker compose restart"

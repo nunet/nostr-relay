@@ -162,6 +162,10 @@ in the list unless `--drop <avatar>` names it, and it refuses if an avatar has
 no key file rather than writing a short list — a silently short allowlist
 locks an avatar out with a confusing error at the relay.
 
+With no avatar listed it runs only when `--drop` is given, and by the same rule: every
+key the list would lose must be named. That is how a host's last avatar on this relay is
+reaped. It can leave the list empty, which admits nobody, and the script says so.
+
 Unlike the address book, this one **is** access control — it is what the relay enforces
 before accepting an event, and it lives with the relay because the relay is what reads
 it.

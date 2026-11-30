@@ -75,5 +75,33 @@ printf 'not-a-key\n' > "$T/keys/delta/nostr-pubkey-hex"
 check "a malformed key file: refused"       1 "$(run alpha beta delta)"
 check "no KEYS_DIR: refused"                1 "$(CONF="$T/config.toml" "$SA" alpha >/dev/null 2>&1; echo $?)"
 
+# No avatar listed: accepted only when every key the block would lose is named with --drop.
+fixture
+cp "$T/config.toml" "$T/before"
+check "no avatar and no --drop: usage"      2 "$(run)"
+check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+check "no avatar, one of two keys dropped: refused" 1 "$(run --drop alpha)"
+check "  and it names the key it would drop" 0 "$(grep -q 'drop beta' "$T/out"; echo $?)"
+check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+check "no avatar, a --drop the block does not hold: refused" 1 "$(run --drop zeta)"
+check "  and the file is untouched"         0 "$(cmp -s "$T/before" "$T/config.toml"; echo $?)"
+check "no avatar, every key dropped: written" 0 "$(run --drop alpha --drop beta)"
+check "  it says the list is empty"         0 "$(grep -q 'the list is now EMPTY' "$T/out"; echo $?)"
+check "  no key is left"                    1 "$(grep -qE '"[0-9a-f]{64}"' "$T/config.toml"; echo $?)"
+check "  the empty block is still a block"  0 "$(grep -A1 '^pubkey_whitelist = \[$' "$T/config.toml" | tail -1 | grep -qx ']'; echo $?)"
+check "  the rest of the file is kept"      0 "$(grep -qx '# kept = "after the block"' "$T/config.toml"; echo $?)"
+check "  again on the empty block: written" 0 "$(run --drop alpha --drop beta)"
+
+fixture
+sed -i "s/  # beta//" "$T/config.toml"
+check "no avatar, an uncommented key in the block: refused" 1 "$(run --drop alpha --drop beta)"
+
+fixture
+sed -i "/# beta/a\\  \"$E\",  # external: epsilon -- operator X, source <link>" "$T/config.toml"
+check "no avatar, every fleet key dropped, an external key: written" 0 "$(run --drop alpha --drop beta)"
+check "  the external line is kept as it is" 0 "$(grep -qx "  \"$E\",  # external: epsilon -- operator X, source <link>" "$T/config.toml"; echo $?)"
+check "  it does not say the list is empty" 1 "$(grep -q 'EMPTY' "$T/out"; echo $?)"
+check "  the fleet keys are gone"           1 "$(grep -qE "$A|$B" "$T/config.toml"; echo $?)"
+
 echo; echo "$pass passed, $failn failed"
 [ "$failn" = 0 ]
