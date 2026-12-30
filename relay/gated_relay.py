@@ -20,12 +20,12 @@ revoking a key needs no restart. Also read from config.toml:
 
   [network]  address, port
   [limits]   max_event_bytes, max_ws_message_bytes
-  [options]  reject_future_seconds
+  [options]  reject_future_seconds, expiration (NIP-40, off unless true)
   [gate]     relay_urls -- the URLs clients may name in their AUTH event (NIP-42's
              `relay` tag). Empty means any; set it on a public deployment.
 
 Storage is SQLite. Supported: NIP-01, NIP-09 (deletion, by the author only), NIP-11
-(the info document), NIP-42. Ephemeral kinds (20000-29999) are relayed, not stored.
+(the info document), NIP-40 (when switched on), NIP-42. Ephemeral kinds (20000-29999) are relayed, not stored.
 Replaceable kinds are stored like any other -- nothing on the fabric uses them.
 """
 import asyncio
@@ -51,6 +51,7 @@ AUTH_WINDOW = 600            # seconds an AUTH event's created_at may be off by
 MAX_SUBS = 20                # per connection
 MAX_FILTERS = 10             # per REQ
 MAX_LIMIT = 5000             # per filter
+SWEEP = int(os.environ.get("RELAY_SWEEP", "60"))   # seconds between two sweeps of what is over (NIP-40)
 
 log = logging.getLogger("gated-relay")
 
@@ -74,6 +75,7 @@ class Config:
         self.max_event_bytes = int(lim.get("max_event_bytes", 131072))
         self.max_ws_bytes = int(lim.get("max_ws_message_bytes", 262144))
         self.reject_future = int(opt.get("reject_future_seconds", 1800))
+        self.expiration = opt.get("expiration") is True
         self.allow = {k.lower() for k in raw.get("authorization", {}).get("pubkey_whitelist", [])}
         self.relay_urls = {norm_url(u) for u in raw.get("gate", {}).get("relay_urls", [])}
         self.info = raw.get("info", {})
@@ -130,6 +132,19 @@ def tag_values(ev, name):
     return [t[1] for t in ev["tags"] if len(t) >= 2 and t[0] == name]
 
 
+def expiration(ev):
+    """NIP-40: when the event ends, or None; and why its tag cannot be used, or None."""
+    tags = [t for t in ev["tags"] if t and t[0] == "expiration"]
+    if not tags:
+        return None, None
+    if len(tags) > 1:
+        return None, "invalid: more than one expiration tag"
+    end = tags[0][1] if len(tags[0]) > 1 else ""
+    if not (end.isascii() and end.isdigit() and len(end) < 20 and int(end) < 2 ** 63):   # what SQLite can hold
+        return None, "invalid: the expiration is not a time in whole seconds"
+    return int(end), None
+
+
 def readable_by(ev, me):
     return ev["pubkey"] == me or me in tag_values(ev, "p")
 
@@ -166,6 +181,8 @@ class Store:
             CREATE INDEX IF NOT EXISTS tags_id ON tags (id);
             CREATE INDEX IF NOT EXISTS events_pk ON events (pubkey, created_at);
             CREATE INDEX IF NOT EXISTS events_kind ON events (kind, created_at);
+            CREATE TABLE IF NOT EXISTS expirations (id TEXT PRIMARY KEY, ends INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS expirations_ends ON expirations (ends);
         """)
 
     def has(self, eid):
@@ -178,6 +195,9 @@ class Store:
         for t in ev["tags"]:
             if len(t) >= 2 and len(t[0]) == 1:
                 self.db.execute("INSERT INTO tags VALUES (?,?,?)", (ev["id"], t[0], t[1]))
+        end, _ = expiration(ev)      # noted with the setting off too: it counts as soon as it is switched on
+        if end is not None:
+            self.db.execute("INSERT OR IGNORE INTO expirations VALUES (?,?)", (ev["id"], end))
         self.db.execute("COMMIT")
 
     def delete_by(self, ids, author):
@@ -187,12 +207,24 @@ class Store:
             if self.db.execute("SELECT 1 FROM events WHERE id=? AND pubkey=?", (eid, author)).fetchone():
                 self.db.execute("DELETE FROM events WHERE id=?", (eid,))
                 self.db.execute("DELETE FROM tags WHERE id=?", (eid,))
+                self.db.execute("DELETE FROM expirations WHERE id=?", (eid,))
                 n += 1
         return n
 
-    def query(self, f, me):
-        """Events matching one filter that `me` may read, newest first. The read rule
-        is in the SQL, not applied afterwards, so a limit counts readable events."""
+    def sweep(self, now):
+        """NIP-40: deletes what is over, from every table. Returns the number of events."""
+        over = "SELECT id FROM expirations WHERE ends <= ?"
+        with self.db:                # commits, or takes everything back if a step fails
+            self.db.execute("BEGIN")
+            n = self.db.execute(f"DELETE FROM events WHERE id IN ({over})", (now,)).rowcount
+            self.db.execute(f"DELETE FROM tags WHERE id IN ({over})", (now,))
+            self.db.execute("DELETE FROM expirations WHERE ends <= ?", (now,))
+        return n
+
+    def query(self, f, me, now=None):
+        """Events matching one filter that `me` may read, newest first; with `now`, only
+        those that are not over by then (NIP-40). Both rules are in the SQL, not applied
+        afterwards, so a limit counts events that can be handed out."""
         where, args = ["(e.pubkey = ? OR e.id IN (SELECT id FROM tags WHERE k='p' AND v=?))"], [me, me]
         for col, key in (("e.id", "ids"), ("e.pubkey", "authors"), ("e.kind", "kinds")):
             if key in f:
@@ -212,6 +244,8 @@ class Store:
                     return []
                 where.append(f"e.id IN (SELECT id FROM tags WHERE k=? AND v IN ({','.join('?' * len(vals))}))")
                 args += [k[1]] + vals
+        if now is not None:
+            where.append("NOT EXISTS (SELECT 1 FROM expirations x WHERE x.id = e.id AND x.ends <= ?)"); args.append(now)
         limit = min(int(f.get("limit", MAX_LIMIT)), MAX_LIMIT)
         sql = f"SELECT e.json FROM events e WHERE {' AND '.join(where)} ORDER BY e.created_at DESC, e.id LIMIT ?"
         return [json.loads(r[0]) for r in self.db.execute(sql, args + [limit])]
@@ -316,6 +350,12 @@ class Relay:
             return await c.send(["OK", eid, False, "invalid: AUTH events are not stored"])
         if ev["created_at"] > time.time() + self.conf.reject_future:
             return await c.send(["OK", eid, False, "invalid: created_at too far in the future"])
+        if self.conf.expiration:
+            end, why = expiration(ev)
+            if end is not None and end <= time.time():
+                why = "invalid: the event has expired"
+            if why:
+                return await c.send(["OK", eid, False, why])
         if 20000 <= ev["kind"] < 30000:          # ephemeral: relay, never store
             await self.broadcast(ev)
             return await c.send(["OK", eid, True, ""])
@@ -338,8 +378,9 @@ class Relay:
             return await c.send(["CLOSED", sub, "invalid: too many subscriptions"])
         c.subs[sub] = filters
         seen = set()
+        now = int(time.time()) if self.conf.expiration else None
         for f in filters:
-            for ev in self.store.query(f, me):
+            for ev in self.store.query(f, me, now):
                 if ev["id"] not in seen:
                     seen.add(ev["id"])
                     await c.send(["EVENT", sub, ev])
@@ -378,7 +419,7 @@ def http_hook(conf):
             info = {
                 "name": conf.info.get("name", "gated-relay"),
                 "description": conf.info.get("description", "closed relay"),
-                "supported_nips": [1, 9, 11, 42],
+                "supported_nips": [1, 9, 11, 40, 42] if conf.fresh().expiration else [1, 9, 11, 42],
                 "software": "nunet/applications/tools/nostr-relay gated-relay",
                 "limitation": {"auth_required": True, "restricted_writes": True,
                                "max_message_length": conf.max_ws_bytes},
@@ -391,6 +432,18 @@ def http_hook(conf):
     return process_request
 
 
+async def sweeper(conf, store):
+    """Deletes what is over, at the start and then every SWEEP seconds, while the setting is on."""
+    while True:
+        try:
+            n = store.sweep(int(time.time())) if conf.fresh().expiration else 0
+            if n:
+                log.info("%d expired event(s) deleted", n)
+        except Exception as e:  # noqa: BLE001 -- the next round tries again
+            log.error("deleting expired events failed: %s", e)
+        await asyncio.sleep(SWEEP)
+
+
 async def main():
     logging.basicConfig(level=os.environ.get("RELAY_LOG", "INFO"),
                         format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
@@ -398,6 +451,7 @@ async def main():
     if not conf.relay_urls:
         log.warning("[gate] relay_urls is empty: AUTH accepts any relay URL -- set it on a public deployment")
     relay = Relay(conf, Store(DB_PATH))
+    sweeps = asyncio.create_task(sweeper(conf, relay.store))   # noqa: F841 -- kept, or it may be collected
     log.info("listening on %s:%d, %d key(s) on the allowlist", conf.address, conf.port, len(conf.allow))
     async with serve(relay.handler, conf.address, conf.port, max_size=conf.max_ws_bytes,
                      process_request=http_hook(conf), ping_interval=30):
