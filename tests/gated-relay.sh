@@ -72,6 +72,57 @@ ev_b="$(NOSTR_SECRET_KEY="$KB" nak event -k 3838 -c "b's own" --tag "p=$PC" 2>/d
 out="$(echo "$ev_b" | NOSTR_SECRET_KEY="$KA" timeout 15 nak event --auth "$URL" 2>&1)"
 check "a member cannot publish another's event" "$(! grep -q 'success' <<<"$out"; echo $?)"
 
+# --- an event that cannot be stored ---------------------------------------------
+# nak makes none like these. <key> <kind> <created_at>, both as JSON: signs in, sends it, prints the relay's answer.
+odd() { timeout 15 "$PY" -I -c '
+import hashlib, json, sys, time
+from coincurve import PrivateKey
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+url, key = sys.argv[1], PrivateKey(bytes.fromhex(sys.argv[2]))
+def event(kind, at, tags):
+    ev = {"pubkey": key.public_key.format()[1:].hex(), "created_at": at, "kind": kind, "tags": tags, "content": ""}
+    ser = json.dumps([0, ev["pubkey"], at, kind, tags, ""], separators=(",", ":")).encode()
+    return ev | {"id": hashlib.sha256(ser).hexdigest(), "sig": key.sign_schnorr(hashlib.sha256(ser).digest()).hex()}
+with connect(url) as ws:
+    def said(what):
+        while (msg := json.loads(ws.recv(timeout=10)))[0] != what: pass
+        return msg
+    ws.send(json.dumps(["AUTH", event(22242, int(time.time()), [["relay", url], ["challenge", said("AUTH")[1]]])]))
+    assert said("OK")[2], "not signed in"
+    ws.send(json.dumps(["EVENT", event(json.loads(sys.argv[3]), json.loads(sys.argv[4]), [["p", sys.argv[5]]])]))
+    try: print(said("OK")[2:])
+    except ConnectionClosed as e: print("closed", e.rcvd and e.rcvd.code)
+' "$URL" "$1" "$2" "$3" "$PB" 2>&1; }
+NOW="$(date +%s)"; HUGE=1180591620717411303424             # 2^70
+check "the client for odd events: a good one is taken" "$([[ "$(odd "$KC" 3842 "$NOW")" == "[True, "* ]]; echo $?)"   # not 3838: C reads its own, below
+for bad in "$HUGE $NOW" "65536 $NOW" "-1 $NOW" "true $NOW" "3838 -$HUGE" "3838 true"; do
+    check "kind and time $bad: refused"         "$([[ "$(odd "$KC" $bad)" == "[False, 'invalid: created_at or kind']" ]]; echo $?)"
+done
+check "the last kind there is: taken"           "$([[ "$(odd "$KC" 65535 "$NOW")" == "[True, "* ]]; echo $?)"
+check "... and what another one sends is stored" "$(pub "$KA" -k 3841 -c "after it" --tag "p=$PB" | grep -q success && [[ "$(req "$KB" -k 3841 | jq -r .content)" == "after it" ]]; echo $?)"
+# Should a step fail for any other reason (a full disk): nothing of it stays, and the next one goes.
+said="$("$PY" -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("relay", sys.argv[1]); relay = importlib.util.module_from_spec(spec); spec.loader.exec_module(relay)
+store = relay.Store(sys.argv[2])
+def event(n): return {"id": n * 64, "pubkey": "a" * 64, "kind": 1, "created_at": 1, "tags": [["p", "b"], ["expiration", "9"]], "content": ""}
+def fails(what, *args):
+    try: what(*args)
+    except Exception: return True
+def rows(n): return [store.db.execute(f"SELECT count(*) FROM {t} WHERE id=?", (n * 64,)).fetchone()[0] for t in ("events", "tags", "expirations")]
+no = "CREATE TRIGGER no BEFORE {} ON expirations BEGIN SELECT RAISE(ABORT, \"no\"); END"
+store.db.execute(no.format("INSERT")); print(fails(store.put, event("1")), rows("1")); store.db.execute("DROP TRIGGER no")
+print(fails(store.put, event("2")), rows("2"))
+store.db.execute(no.format("DELETE")); print(fails(store.delete_by, ["2" * 64], "a" * 64), rows("2")); store.db.execute("DROP TRIGGER no")
+print(fails(store.put, event("3")), rows("3"), store.delete_by(["2" * 64, "3" * 64], "a" * 64), rows("2"), rows("3"))
+' "$NEW" "$T/store/relay.sqlite3" 2>&1)"
+row() { check "$1" "$([[ "$(sed -n "$2p" <<<"$said")" == "$3" ]]; echo $?)"; }
+row "a step of storing fails: nothing of it stays" 1 "True [0, 0, 0]"
+row "... and the next one is stored"            2 "None [1, 1, 1]"
+row "a step of deleting fails: all of it stays" 3 "True [1, 1, 1]"
+row "... and the next ones are stored, and deleted" 4 "None [1, 1, 1] 2 [0, 0, 0] [0, 0, 0]"
+
 # --- reading: only what you wrote, or what names you ---------------------------
 check "the addressee reads it"                  "$(req "$KB" -k 3838 --tag "p=$PB" | jq -r .content | grep -qx 'a to b'; echo $?)"
 check "the author reads it, by id"              "$([[ "$(req "$KA" -i "$ID_AB" | jq -r .id)" == "$ID_AB" ]]; echo $?)"
@@ -156,7 +207,8 @@ check "... one without a value too"             "$(says 'not a time' -c x --tag 
 check "... one that is too large too"           "$(says 'not a time' -c x --tag expiration=9223372036854775808)"
 check "two expirations are refused"             "$(says 'more than one' -c x --tag "expiration=$(ends 90)" --tag "expiration=$(ends 90)")"
 STAYS="$(send -c stays -k 3840 --ts "$(ends -100)")"
-END="$(ends 8)"; SHORT="$(send -c short -k 3840 --tag "expiration=$END")"
+# An end is fixed before the first try to send: far enough away for a slow machine, and within the 15 s of until_.
+END="$(ends 12)"; SHORT="$(send -c short -k 3840 --tag "expiration=$END")"
 newest() { [[ "$(req "$KB" -k 3840 -l 1 | jq -r .content)" == "$1" ]]; }
 check "an event with an end is handed out before it" "$(tries newest short; echo $?)"
 check "... and not after it: a limit counts the older one" "$(until_ newest stays && (( $(date +%s) >= END )); echo $?)"
@@ -178,7 +230,7 @@ setting ''; start "$NEW" 1
 OVER="$(send -c over --tag "expiration=$(ends -10)")"; WAS="$(rows "$OVER")"
 setting 'expiration = true'                      # nobody asks the relay anything from here on
 check "switched on while it runs: the next sweep deletes" "$([[ "$WAS" == "1 1 1" ]] && until_ gone "$OVER"; echo $?)"
-SHORT="$(send -c short --tag "expiration=$(ends 5)")"; WAS="$(rows "$SHORT")"
+SHORT="$(send -c short --tag "expiration=$(ends 12)")"; WAS="$(rows "$SHORT")"
 check "what ends while it runs is deleted"      "$([[ "$WAS" == "1 1 1" ]] && until_ gone "$SHORT"; echo $?)"
 check "a sweep that deletes nothing says nothing" "$(! grep -q ' 0 expired' "$T/relay.log"; echo $?)"
 
@@ -190,7 +242,7 @@ DB="$T/before/relay.sqlite3"; start "$OLD" 0
 FIRST="$(send -c first)"; OVER="$(send -c over --tag "expiration=$(ends -10)")"
 start "$NEW" 1
 check "its events are all there"                "$(there "$FIRST" && there "$OVER"; echo $?)"
-SHORT="$(send -c short --tag "expiration=$(ends 5)")"; WAS="$(rows "$SHORT")"
+SHORT="$(send -c short --tag "expiration=$(ends 12)")"; WAS="$(rows "$SHORT")"
 check "a new one with an end is deleted in time" "$([[ "$WAS" == "1 1 1" ]] && until_ gone "$SHORT"; echo $?)"
 start "$OLD" 0
 AGAIN="$(send -c again)"

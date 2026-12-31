@@ -114,7 +114,9 @@ def check_event(ev):
         return "invalid: not an object"
     if not (is_hex(ev.get("id"), 64) and is_hex(ev.get("pubkey"), 64) and is_hex(ev.get("sig"), 128)):
         return "invalid: id, pubkey or sig malformed"
-    if not isinstance(ev.get("created_at"), int) or not isinstance(ev.get("kind"), int):
+    # NIP-01's kinds, and a time that SQLite can hold. By type(): True is an int too.
+    kind, at = ev.get("kind"), ev.get("created_at")
+    if type(kind) is not int or not 0 <= kind <= 65535 or type(at) is not int or not -2 ** 63 <= at < 2 ** 63:
         return "invalid: created_at or kind"
     if not isinstance(ev.get("content"), str) or not isinstance(ev.get("tags"), list) \
             or not all(isinstance(t, list) and all(isinstance(x, str) for x in t) for t in ev["tags"]):
@@ -188,33 +190,37 @@ class Store:
     def has(self, eid):
         return self.db.execute("SELECT 1 FROM events WHERE id=?", (eid,)).fetchone() is not None
 
+    # `with self.db` around a BEGIN: commits, or takes everything back if a step fails. A
+    # transaction left open would make every later one fail, for every sender.
     def put(self, ev):
-        self.db.execute("BEGIN")
-        self.db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?)",
-                        (ev["id"], ev["pubkey"], ev["kind"], ev["created_at"], json.dumps(ev, ensure_ascii=False)))
-        for t in ev["tags"]:
-            if len(t) >= 2 and len(t[0]) == 1:
-                self.db.execute("INSERT INTO tags VALUES (?,?,?)", (ev["id"], t[0], t[1]))
         end, _ = expiration(ev)      # noted with the setting off too: it counts as soon as it is switched on
-        if end is not None:
-            self.db.execute("INSERT OR IGNORE INTO expirations VALUES (?,?)", (ev["id"], end))
-        self.db.execute("COMMIT")
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?)",
+                            (ev["id"], ev["pubkey"], ev["kind"], ev["created_at"], json.dumps(ev, ensure_ascii=False)))
+            for t in ev["tags"]:
+                if len(t) >= 2 and len(t[0]) == 1:
+                    self.db.execute("INSERT INTO tags VALUES (?,?,?)", (ev["id"], t[0], t[1]))
+            if end is not None:
+                self.db.execute("INSERT OR IGNORE INTO expirations VALUES (?,?)", (ev["id"], end))
 
     def delete_by(self, ids, author):
         """NIP-09: an event is deleted only by its own author."""
         n = 0
-        for eid in ids:
-            if self.db.execute("SELECT 1 FROM events WHERE id=? AND pubkey=?", (eid, author)).fetchone():
-                self.db.execute("DELETE FROM events WHERE id=?", (eid,))
-                self.db.execute("DELETE FROM tags WHERE id=?", (eid,))
-                self.db.execute("DELETE FROM expirations WHERE id=?", (eid,))
-                n += 1
+        with self.db:
+            self.db.execute("BEGIN")
+            for eid in ids:
+                if self.db.execute("SELECT 1 FROM events WHERE id=? AND pubkey=?", (eid, author)).fetchone():
+                    self.db.execute("DELETE FROM events WHERE id=?", (eid,))
+                    self.db.execute("DELETE FROM tags WHERE id=?", (eid,))
+                    self.db.execute("DELETE FROM expirations WHERE id=?", (eid,))
+                    n += 1
         return n
 
     def sweep(self, now):
         """NIP-40: deletes what is over, from every table. Returns the number of events."""
         over = "SELECT id FROM expirations WHERE ends <= ?"
-        with self.db:                # commits, or takes everything back if a step fails
+        with self.db:
             self.db.execute("BEGIN")
             n = self.db.execute(f"DELETE FROM events WHERE id IN ({over})", (now,)).rowcount
             self.db.execute(f"DELETE FROM tags WHERE id IN ({over})", (now,))

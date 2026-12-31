@@ -68,8 +68,9 @@ revoking a key needs no restart.
 are off unless `config.toml` has `expiration = true` under `[options]`. Then an event with a tag
 `["expiration", "<unix time in seconds>"]` is refused once that time is over, is no longer handed
 out, and is deleted within a minute; a tag that is not a whole number, or a second one, is refused.
-An event without the tag stays for good. The tag is noted while the setting is off too, so it counts
-for those events as soon as it is switched on; events stored by a relay from before this setting stay.
+An event without the tag stays for good. A tag that can be used is noted while the setting is off too, so
+it counts for those events as soon as it is switched on. An event taken while it was off with a tag that
+cannot be used, or with two, stays; so do events stored by a relay from before this setting.
 
 ## Contents
 
