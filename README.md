@@ -64,6 +64,14 @@ read the fabric's metadata. The allowlist is the same file, written by the same
 `scripts/sync-allowlist`, and it is **re-read when it changes**, so adding or
 revoking a key needs no restart.
 
+**Events that end by themselves** ([NIP-40](https://github.com/nostr-protocol/nips/blob/master/40.md))
+are off unless `config.toml` has `expiration = true` under `[options]`. Then an event with a tag
+`["expiration", "<unix time in seconds>"]` is refused once that time is over, is no longer handed
+out, and is deleted within a minute; a tag that is not a whole number, or a second one, is refused.
+An event without the tag stays for good. A tag that can be used is noted while the setting is off too, so
+it counts for those events as soon as it is switched on. An event taken while it was off with a tag that
+cannot be used, or with two, stays; so do events stored by a relay from before this setting.
+
 ## Contents
 
 | file | what |

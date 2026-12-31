@@ -19,6 +19,7 @@ port = 8080
 
 [options]
 reject_future_seconds = 1800
+# expiration = true           # NIP-40: events with an `expiration` tag end by themselves (README); off if missing
 
 [limits]
 # Small closed set; keep generous but bounded.
